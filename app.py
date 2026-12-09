@@ -1,5 +1,6 @@
 from pathlib import Path
 import base64
+import re
 
 import pandas as pd
 import streamlit as st
@@ -10,6 +11,23 @@ from boolean_engine import (
     evaluate_query_file,
     guide_query_file,
 )
+
+
+# Scopus download only: preserve the original Boolean matching queries.
+def scopus_compatible_query(text):
+    changes = []
+    def replace_phrase(match):
+        def replace_term(term_match):
+            term = term_match.group(0)
+            positions = [i for i, ch in enumerate(term) if ch in "*?"]
+            if len(positions) <= 1:
+                return term
+            keep = positions[-1]
+            revised = "".join(ch for i, ch in enumerate(term) if ch not in "*?" or i == keep)
+            changes.append((term, revised))
+            return revised
+        return '"' + re.sub(r"\S+", replace_term, match.group(1)) + '"'
+    return re.sub(r'"([^"\n]*)"', replace_phrase, text), changes
 
 
 SDG_NAMES = {
@@ -1445,11 +1463,14 @@ elif menu == "자료실":
     st.title("📁 SDG 검색식 자료실")
     st.write(
         "17개 UN 지속가능발전목표별 Elsevier/SCOPUS Boolean 검색식 원문을 확인하고 "
-        "각 파일을 내려받을 수 있습니다."
+        "각 파일을 내려받을 수 있습니다. Scopus 직접 검색용 수정본도 별도로 제공합니다."
     )
     st.caption(
         "※ 본 자료는 연구성과 SDG 분류 원리를 이해하고 검색식을 확인하기 위한 참고자료입니다."
     )
+
+    st.info("원본은 자체 SDG 매칭에 사용됩니다. Scopus 검색용은 한 검색어 내 중복 와일드카드의 마지막 기호만 남긴 시험용 수정본입니다. 검색 범위가 달라질 수 있으며 Scopus 실제 검증이 필요합니다.")
+    jbnu_only = st.checkbox("Scopus 검색용에 전북대학교 소속 조건 추가", value=True)
 
     def render_sdg_resource_card(sdg: int):
         query_path = Path(query_dir) / f"SDG{sdg:02d}.txt"
@@ -1475,7 +1496,7 @@ elif menu == "자료실":
                 f'download="SDG{sdg:02d}.txt" '
                 f'style="color:#004386 !important; '
                 f'border:1px solid #9eb9d6; background:#ffffff;">'
-                f'↓ SDG {sdg}.txt 다운로드'
+                f'↓ 원본 TXT 다운로드'
                 f'</a>'
             )
         else:
@@ -1495,6 +1516,19 @@ elif menu == "자료실":
         )
 
         st.markdown(card_html, unsafe_allow_html=True)
+        if query_path.exists():
+            raw = query_path.read_text(encoding="utf-8-sig")
+            revised, changes = scopus_compatible_query(raw)
+            query = f"AF-ID(60001187) AND ({revised.strip()})" if jbnu_only else revised
+            st.download_button(
+                "Scopus 검색용 TXT",
+                data=query.encode("utf-8"),
+                file_name=f"SDG{sdg:02d}_Scopus_test.txt",
+                mime="text/plain",
+                key=f"scopus_test_{sdg}",
+            )
+            st.caption(f"중복 와일드카드 수정 {len(changes)}건 · 실제 검색 검증 필요")
+
 
     st.subheader("17개 지속가능발전목표")
 
