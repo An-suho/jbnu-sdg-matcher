@@ -87,7 +87,7 @@ def compact_notes(notes):
 @st.cache_resource(show_spinner=False)
 def get_query_paths(query_dir: str):
     base = Path(query_dir)
-    return {i: base / f"SDG{i:02d}.txt" for i in range(1, 17)}
+    return {i: base / f"SDG{i:02d}.txt" for i in range(1, 18)}
 
 
 def run_all_sdgs(paper: Paper, query_dir: str):
@@ -1115,7 +1115,7 @@ elif menu == "연구성과 SDG 매칭 시스템":
         st.subheader("2. 분석 결과")
 
         summary_rows = []
-        for sdg in range(1, 17):
+        for sdg in range(1, 18):
             item = results[sdg]
             result = item["result"]
 
@@ -1175,7 +1175,7 @@ elif menu == "연구성과 SDG 매칭 시스템":
 
         st.subheader("3. SDG별 연구성과 포착 근거")
 
-        for sdg in range(1, 17):
+        for sdg in range(1, 18):
             item = results[sdg]
             result = item["result"]
 
@@ -1266,7 +1266,7 @@ elif menu == "연구성과 SDG 매칭 시스템":
 
         guide_found = False
 
-        for sdg in range(1, 17):
+        for sdg in range(1, 18):
             item = results[sdg]
             result = item["result"]
 
