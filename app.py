@@ -30,6 +30,86 @@ def scopus_compatible_query(text):
     return re.sub(r'"([^"\n]*)"', replace_phrase, text), changes
 
 
+
+# Split only logically safe OR branches; never cut a phrase or exclusion.
+def split_scopus_query(text, institution=True, year=None, limit=45):
+    import re
+    # Quoted phrases, exact phrases and field arguments remain indivisible.
+    matches = list(re.finditer(r'"[^"\n]*"|\{[^}]*\}|\bAND\s+NOT\b|\b(?:AND|OR|NOT)\b|[()]|[^\s()"{}]+', text, flags=re.I))
+    tokens = [m.group(0) for m in matches]
+    pos = 0
+    def atom():
+        nonlocal pos
+        if pos >= len(tokens): raise ValueError("Unexpected end")
+        t = tokens[pos]; pos += 1
+        if t == '(':
+            v = expr(0)
+            if pos >= len(tokens) or tokens[pos] != ')': raise ValueError("Unbalanced parentheses")
+            pos += 1; return v
+        if pos < len(tokens) and tokens[pos] == '(':
+            start = pos; depth = 0
+            while pos < len(tokens):
+                q = tokens[pos]; pos += 1
+                if q == '(': depth += 1
+                elif q == ')':
+                    depth -= 1
+                    if depth == 0: break
+            if depth: raise ValueError("Unbalanced field")
+            return ('leaf', text[matches[start-1].start():matches[pos-1].end()])
+        raise ValueError('Unsupported syntax: '+t)
+    # Scopus processes OR before AND, then AND NOT.
+    prec = {'AND NOT':1,'AND':2,'OR':3}
+    def expr(minimum):
+        nonlocal pos
+        v = atom()
+        while pos < len(tokens):
+            op = ' '.join(tokens[pos].upper().split()); level = prec.get(op,0)
+            if level <= minimum: break
+            pos += 1; right = expr(level)
+            if op in ('OR','AND') and v[0] == op: v = (op, v[1]+[right])
+            else: v = (op,[v,right])
+        return v
+    tree = expr(0)
+    if pos != len(tokens): raise ValueError('Unparsed tokens: '+str(tokens[pos:pos+4]))
+    def render(n):
+        if n[0]=='leaf': return n[1]
+        return '('+(' '+n[0]+' ').join(map(render,n[1]))+')'
+    def cost(n):
+        if n[0]=='leaf': return len(re.findall(r'\b(?:AND|OR|NOT)\b',n[1],re.I))
+        return (len(n[1])-1)*(2 if n[0]=='AND NOT' else 1)+sum(map(cost,n[1]))
+    prefix = []
+    if institution: prefix.append('AF-ID(60001187)')
+    if year is not None: prefix.append(f'PUBYEAR = {int(year)}')
+    budget=limit-len(prefix)
+    rows=[]
+    def add(kind, value):
+        ref=f'Q{len(rows)+1:04d}'
+        rows.append((ref,kind,value)); return ref
+    def plan(n):
+        if cost(n)<=budget:
+            return add('SEARCH',' AND '.join(prefix+[render(n)]))
+        op,kids=n
+        if op=='leaf': raise ValueError('Field expression exceeds budget')
+        refs=[]; batch=[]; used=0
+        def flush():
+            nonlocal batch,used
+            if batch:
+                refs.append(plan((op,batch) if len(batch)>1 else batch[0])); batch=[]; used=0
+        if op in ('OR','AND'):
+            for child in kids:
+                c=cost(child)
+                if c>budget:
+                    flush(); refs.append(plan(child)); continue
+                if batch and used+1+c>budget: flush()
+                used+=c+bool(batch); batch.append(child)
+            flush()
+        else:
+            refs=[plan(child) for child in kids]
+        return add(op,' '.join(refs))
+    plan(tree)
+    return rows
+
+
 SDG_NAMES = {
     1: "빈곤퇴치",
     2: "기아종식",
@@ -1529,6 +1609,24 @@ elif menu == "자료실":
             )
             st.caption(f"중복 와일드카드 수정 {len(changes)}건 · 실제 검색 검증 필요")
 
+
+    st.subheader("Scopus 분할 검색 (시험용)")
+    st.caption("원본 검색식을 유지한 분할 실행 계획입니다. SEARCH 행을 각각 실행하고 OR(합집합), AND(교집합), AND NOT(차집합) 행을 검색 이력 또는 EID 목록으로 결합하세요. 건수를 단순 합산하지 마세요.")
+    split_sdg = st.selectbox("분할 검색 대상", list(range(1,18)), format_func=lambda x: f"SDG {x} · {SDG_NAMES[x]}")
+    split_year = st.number_input("발행연도 (0: 제한 없음)", min_value=0, max_value=2100, value=2025, step=1)
+    split_path = Path(query_dir) / f"SDG{split_sdg:02d}.txt"
+    if split_path.exists():
+        try:
+            plan_rows = split_scopus_query(split_path.read_text(encoding="utf-8-sig"), jbnu_only, split_year or None)
+            plan_df = pd.DataFrame(plan_rows, columns=["ID", "작업", "검색식 또는 결합 대상"])
+            search_rows = [r for r in plan_rows if r[1] == "SEARCH"]
+            st.caption(f"개별 검색 {len(search_rows)}개 · 최종 결과 ID: {plan_rows[-1][0]} · 실제 Scopus 검증 필요")
+            st.download_button("분할 검색 실행 계획 CSV", plan_df.to_csv(index=False).encode("utf-8-sig"), file_name=f"SDG{split_sdg:02d}_search_plan.csv", mime="text/csv")
+            chosen = st.selectbox("개별 검색식 선택", search_rows, format_func=lambda r: r[0])
+            st.code(chosen[2], language=None)
+            st.download_button("선택 검색식 TXT", chosen[2].encode("utf-8"), file_name=f"SDG{split_sdg:02d}_{chosen[0]}.txt", mime="text/plain")
+        except (ValueError, RecursionError) as exc:
+            st.warning(f"안전하게 분할할 수 없는 검색식입니다: {exc}")
 
     st.subheader("17개 지속가능발전목표")
 
