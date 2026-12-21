@@ -1,4 +1,5 @@
 import re
+import unicodedata
 import hashlib
 import base64
 import io
@@ -20,11 +21,11 @@ SDG_ICON_DATA = {1: 'iVBORw0KGgoAAAANSUhEUgAAAHgAAAB4CAYAAAA5ZDbSAAAACXBIWXMAAC4
 HEADINGS = {
     'abstract': '초록', 'summary': '초록', '초록': '초록', '요약': '초록',
     'introduction': '서론', '서 론': '서론', '서언': '서론', '서 언': '서론', '맺음말': '결론', '결 론': '결론', '참 고 문 헌': '제외', '실험 방법': '연구 방법', '실험방법': '연구 방법', '실험 결과': '연구 결과', 'background': '서론', '서론': '서론', 'general introduction': '서론', 'introduction and background': '서론', 'background and introduction': '서론', '연구 배경': '서론', '서론 및 연구 배경': '서론',
-    'materials and methods': '연구 방법', 'experimental methods': '연구 방법', 'experimental procedure': '연구 방법', 'experimental procedures': '연구 방법', 'materials & methods': '연구 방법', 'methods and materials': '연구 방법',
+    'materials and methods': '연구 방법', 'experimental methods': '연구 방법', 'experimental procedure': '연구 방법', 'experimental procedures': '연구 방법', 'experimental section': '연구 방법', 'experimental details': '연구 방법', 'experimental methods and materials': '연구 방법', 'materials & methods': '연구 방법', 'methods and materials': '연구 방법',
     'methods': '연구 방법', 'methodology': '연구 방법', 'experimental': '연구 방법', '연구 방법': '연구 방법', '재료 및 방법': '연구 방법',
     'results': '연구 결과', '연구 결과': '연구 결과', '결과': '연구 결과',
-    'discussion': '고찰', '고찰': '고찰', 'results and discussion': '결과 및 고찰', 'results & discussion': '결과 및 고찰', 'results and discussions': '결과 및 고찰', '결과 및 고찰': '결과 및 고찰',
-    'conclusion': '결론', 'summary and conclusions': '결론', 'concluding remarks': '결론', 'conclusions': '결론', '결론': '결론',
+    'discussion': '고찰', '고찰': '고찰', 'results and discussion': '결과 및 고찰', 'results & discussion': '결과 및 고찰', 'results and discussions': '결과 및 고찰', 'experimental results and discussion': '결과 및 고찰', 'results and analysis': '결과 및 고찰', '결과 및 고찰': '결과 및 고찰',
+    'conclusion': '결론', 'summary and conclusions': '결론', 'concluding remarks': '결론', 'discussion and conclusion': '결론', 'conclusion and future work': '결론', 'conclusions': '결론', '결론': '결론',
     'references': '제외', 'bibliography': '제외', '참고문헌': '제외', 'acknowledgements': '제외', 'acknowledgments': '제외', 'author contributions': '제외', 'funding': '제외', 'declarations': '제외', 'supplementary information': '제외'
 }
 STOP = set(ENGLISH_STOP_WORDS) | set('study studies research paper article figure figures fig table tables et al result results findings shown using used investigated investigate hypothesized observed demonstrated revealed significantly significant respectively compared treatment treatments showed found increased decreased improved enhanced effect effects level levels different individual current previous present also analysis data values copyright author authors page pages open access 연구 논문 결과 분석 사용 이용 대한 위한 통해 따른 또한 경우 있다 있으며 하였다 한다 이러한 것으로 것이다 나타났다 관련 수행 확인 각각 그리고'.split())
@@ -40,7 +41,8 @@ NUMBER = re.compile(r'(?<![\w.])(?:[pP]\s*(?:<=|>=|[<≤=>≥])\s*'+NUM+r'|[nN]\
 
 def heading_parts(line):
     # PDF extraction can put a heading and its first sentence on one line.
-    unnumbered = re.sub(r'^\s*(?:\d+(?:\.\d+)*(?:[.)]\s*|\s+)|[IVX]+[.)]\s*)', '', line.strip(), flags=re.I)
+    normalized=unicodedata.normalize('NFKC',line).replace('\u200b','').replace('\ufeff','')
+    unnumbered = re.sub(r'^\s*(?:\d+(?:\.\d+)*(?:[.)]\s*|\s+)|[IVX]+[.)]\s*)', '', normalized.strip(), flags=re.I)
     key = unnumbered.strip(':： .').casefold()
     compact = re.sub(r'\s+', '', key)
     for name, section in HEADINGS.items():
@@ -53,6 +55,10 @@ def heading_parts(line):
         for name, section in HEADINGS.items():
             if prefix == re.sub(r'\s+', '', name):
                 return section, inline.group(2)
+    # Journals also print a bold Abstract label followed by prose without a colon.
+    abstract_inline=re.match(r'^(?:abstract|초\s*록|요\s*약)\s+(\S.*)$',unnumbered,re.I)
+    if abstract_inline:
+        return '초록', abstract_inline.group(1)
     # Numbered topical headings in reviews need not be named Introduction/Methods.
     if re.match(r'^\s*\d+(?:\.\d+)*[.)]\s+', line) and len(key)<65 and re.match(r'[가-힣]',key) and not re.search(r'[.!?。,;]$',key):
         return '본문 기타', ''
@@ -60,6 +66,142 @@ def heading_parts(line):
 
 def heading(line):
     return heading_parts(line)[0]
+
+# Retain PDF line coordinates: a global y/x sort can splice two columns
+# into a single sentence. Detect persistent gutters from parallel text rows.
+def pdf_text_lines(page):
+    rows=[]
+    width=float(page.rect.width)
+    for block in page.get_text('dict', sort=False).get('blocks',[]):
+        if block.get('type',0)!=0:
+            continue
+        for line in block.get('lines',[]):
+            spans=[sp for sp in line.get('spans',[]) if sp.get('text','').strip()]
+            if not spans:
+                continue
+            direction=line.get('dir',(1,0))
+            if direction[0]<0.8 or abs(direction[1])>0.3:
+                # Rotated marginal labels are not ordinary reading-order text.
+                continue
+            spans.sort(key=lambda sp:sp['bbox'][0])
+            # Some PDFs store two visually separate columns in one logical line.
+            # Split only at an unusually large physical gap, never at normal words.
+            gap_limit=max(18.0,width*0.035)
+            parts=[]; current=[]
+            for sp in spans:
+                if current and sp['bbox'][0]-current[-1]['bbox'][2]>gap_limit:
+                    parts.append(current); current=[]
+                current.append(sp)
+            if current: parts.append(current)
+            for part in parts:
+                text=''
+                for i,sp in enumerate(part):
+                    t=sp['text']
+                    if text and i and not text[-1].isspace() and not t[0].isspace():
+                        gap=sp['bbox'][0]-part[i-1]['bbox'][2]
+                        if gap>max(0.6,float(sp.get('size',10))*0.14):
+                            text+=' '
+                    text+=t
+                text=text.strip()
+                if not text: continue
+                x0=min(sp['bbox'][0] for sp in part)
+                y0=min(sp['bbox'][1] for sp in part)
+                x1=max(sp['bbox'][2] for sp in part)
+                y1=max(sp['bbox'][3] for sp in part)
+                rows.append((x0,y0,x1,y1,text))
+    return rows
+
+def _parallel_support(left,right,typical_height):
+    # Count rows that coexist vertically, not separate top/bottom paragraphs.
+    if not left or not right: return 0
+    overlap=max(0.0,min(max(r[3] for r in left),max(r[3] for r in right))-
+                max(min(r[1] for r in left),min(r[1] for r in right)))
+    if overlap<2.5*typical_height: return 0
+    a=[(r[1]+r[3])/2 for r in left]
+    b=[(r[1]+r[3])/2 for r in right]
+    tolerance=max(4,typical_height*1.15)
+    return min(sum(any(abs(y-z)<=tolerance for z in b) for y in a),
+               sum(any(abs(y-z)<=tolerance for z in a) for y in b))
+
+def _column_gutters(rows,width):
+    if len(rows)<6 or width<=0: return []
+    heights=sorted(max(1,r[3]-r[1]) for r in rows)
+    h=heights[len(heights)//2]
+    # Candidate cut positions are tested in the central part of the page;
+    # persistent left/right text and vertical overlap are both required.
+    min_width=width*0.14
+    eligible=[r for r in rows if r[2]-r[0]>=min_width and len(r[4])>=8]
+    if len(eligible)<6: return []
+    tolerance=max(1.0,width*.004)
+    def sides(cuts):
+        bounds=[0]+cuts+[width]
+        return [[r for r in eligible if r[0]>=a-tolerance and r[2]<=b+tolerance]
+                for a,b in zip(bounds,bounds[1:])]
+    choices=[]
+    for i in range(32,69):
+        x=width*i/100
+        left,right=sides([x])
+        support=_parallel_support(left,right,h)
+        if support>=3 and min(len(left),len(right))>=3:
+            # Prefer a gutter with simultaneous text, few crossing rows
+            # and a center position rather than a cut through a paragraph.
+            crossing=len(eligible)-len(left)-len(right)
+            score=2*support+min(len(left),len(right))-.4*crossing
+            choices.append((score,-abs(i-50),x))
+    # Three columns are accepted only with independent parallel evidence
+    # in all three bands; otherwise use a conservative two/one-column mode.
+    triples=[]
+    for i in range(27,40,2):
+        for j in range(61,74,2):
+            cuts=[width*i/100,width*j/100]
+            l,m,r=sides(cuts)
+            a=_parallel_support(l,m,h); b=_parallel_support(m,r,h)
+            if min(a,b,len(l),len(m),len(r))<3: continue
+            crossing=len(eligible)-len(l)-len(m)-len(r)
+            score=2*min(a,b)+min(len(l),len(m),len(r))-.4*crossing
+            triples.append((score,-abs(i-33)-abs(j-67),cuts))
+    if triples:
+        score,_,cuts=max(triples)
+        # Three sustained bands must account for most eligible text.
+        columns=sides(cuts)
+        if sum(map(len,columns))>=.7*len(eligible) and score>0:
+            return cuts
+    return [max(choices)[2]] if choices else []
+
+def extract_pdf_page(page):
+    rows=pdf_text_lines(page)
+    if not rows:
+        return page.get_text('text',sort=False)
+    width=float(page.rect.width)
+    cuts=_column_gutters(rows,width)
+    # One-column pages use geometric line order; multi-column pages use
+    # column order within bands separated by genuinely spanning lines.
+    def row_order(r):
+        return (round((r[1]+r[3])/2,1),r[0])
+    ordered=sorted(rows,key=row_order)
+    if not cuts:
+        return '\n'.join(r[4] for r in ordered)
+    tol=max(1.0,width*.004)
+    band=[]; out=[]
+    def col_index(r):
+        if any(r[0]<x-tol and r[2]>x+tol for x in cuts):
+            return None
+        return sum((r[0]+r[2])/2>x for x in cuts)
+    def flush_band():
+        if not band: return
+        members=[[] for _ in range(len(cuts)+1)]
+        for r in band: members[col_index(r)].append(r)
+        for member in members:
+            out.extend(r[4] for r in sorted(member,key=row_order))
+        band.clear()
+    for r in ordered:
+        if col_index(r) is None:
+            flush_band()
+            out.append(r[4])
+        else:
+            band.append(r)
+    flush_band()
+    return '\n'.join(out)
 
 # Filter publication metadata before either SDG search sees the text.
 META_START = re.compile(r'^\s*[*†‡¹²³\d. ]*(?:correspondence(?:\s+to)?|corresponding authors?|author affiliations?|affiliations?|교신\s*저자|저자\s*소속)\s*(?:[:：]|$)', re.I)
@@ -398,9 +540,9 @@ def main():
     st.markdown('<div class="jb-hero">'+img_tag(root/'logo.png','전북대학교 로고')+'<div><div class="jb-kicker">JEONBUK NATIONAL UNIVERSITY · RESEARCH SUPPORT</div><div class="jb-title">JBNU Research Keyword Explorer</div><div class="jb-sub">논문 핵심 키워드 및 SDGs 관련 용어 자동 분석 시스템</div><span class="jb-version">RESEARCH SUPPORT · SDG 01–16</span></div></div>',unsafe_allow_html=True)
     st.caption('논문 입력 → 자동 분석 → 키워드 및 원문 확인')
     def footer():
-        st.markdown('<div class="jb-footer"><b>JBNU Research Keyword Explorer · v6.2.2-r1</b><br>전북대학교 연구지원용 검증 프로그램 · SDG 1~16 분석</div>',unsafe_allow_html=True)
+        st.markdown('<div class="jb-footer"><b>JBNU Research Keyword Explorer · v6.2.2-r2</b><br>전북대학교 연구지원용 검증 프로그램 · SDG 1~16 분석</div>',unsafe_allow_html=True)
     st.sidebar.header('분석 설정')
-    st.sidebar.caption('JBNU RESEARCH SUPPORT · 6.2.2-r1')
+    st.sidebar.caption('JBNU RESEARCH SUPPORT · 6.2.2-r2')
     exclude=st.sidebar.checkbox('기존 초록·저자 키워드 제외',True)
     with st.sidebar.expander('이용 안내', expanded=False):
         st.info('추출된 키워드 중 실제 연구 내용과 일치하는 용어를 활용하여 초록을 작성할 경우, 해당 SDG 관련 논문으로 분류될 가능성이 있습니다.')
@@ -441,14 +583,14 @@ def main():
             try:
                 if f.name.lower().endswith('.pdf'):
                     file_bytes=f.getvalue()
-                    file_key=hashlib.sha256(file_bytes).hexdigest()
+                    file_key=hashlib.sha256(b'layout-v2:'+file_bytes).hexdigest()
                     cached=st.session_state.get('pdf55')
                     if cached and cached[0]==file_key:
                         pages=cached[1]
                     else:
                         with st.spinner('PDF 본문 읽는 중'):
                             with fitz.open(stream=file_bytes, filetype="pdf") as doc:
-                                pages = [(i+1, p.get_text("text", sort=True)) for i, p in enumerate(doc)]
+                                pages = [(i+1, extract_pdf_page(p)) for i, p in enumerate(doc)]
                         st.session_state['pdf55']=(file_key,pages)
                     missing=[str(p) for p,t in pages if not t.strip()]
                     if missing: st.warning('텍스트 미추출 페이지: '+', '.join(missing))
@@ -461,7 +603,7 @@ def main():
                 st.session_state.pop('pdf55',None)
                 st.error('파일을 읽지 못했습니다. 파일 형식과 손상 여부를 확인하세요.')
     st.caption('공개 가능한 자료만 입력하세요. 외부 클라우드에서 처리되므로 미공개·기밀 자료는 입력하지 마세요. 스캔 PDF나 복잡한 편집은 텍스트 추출 오류가 발생할 수 있습니다.')
-    sig=hashlib.sha256(repr((pages,exclude,'6.2.2-r1')).encode()).hexdigest()
+    sig=hashlib.sha256(repr((pages,exclude,'6.2.2-r2')).encode()).hexdigest()
     previous=st.session_state.get('v591')
     if previous and previous[0]!=sig:
         st.session_state.pop('v591',None)
